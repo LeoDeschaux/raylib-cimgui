@@ -633,7 +633,7 @@ static void ImGuiNewFrame(float deltaTime)
         io->DisplaySize.y = (float)GetScreenHeight();
     }
     
-    Vector2 resolutionScale = GetWindowScaleDPI();
+    Vector2 resolutionScale = (Vector2){ 1.0f, 1.0f }; /* RG35XX: no DPI query */
     
 #if !defined(__APPLE__)
     if (!IsWindowState(FLAG_WINDOW_HIGHDPI))
@@ -1085,7 +1085,8 @@ void rligImageRenderTextureFit(const RenderTexture* image, bool center)
     if (GlobalContext)
 		igSetCurrentContext(GlobalContext);
 
-    ImVec2 area = igGetContentRegionAvail();
+    ImVec2 area;
+    igGetContentRegionAvail(&area);
 
     float scale =  area.x / image->texture.width;
 
