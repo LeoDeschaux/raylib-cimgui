@@ -5,6 +5,20 @@
 #include <math.h>
 #include <stdint.h>
 
+#if defined(__linux__) && defined(__has_include)
+    #if __has_include(<X11/Xlib.h>) && __has_include(<X11/XKBlib.h>)
+        #define RLIG_HAS_X11 1
+        #define Font X11Font
+        #include <X11/Xlib.h>
+        #include <X11/XKBlib.h>
+        #undef Font
+        #include <dlfcn.h>
+    #endif
+#elif defined(_WIN32)
+    #define WIN32_LEAN_AND_MEAN
+    #include <windows.h>
+#endif
+
 #define FLT_MAX 3.402823466e+38F
 
 #define SET_MOUSE_EVENT(io, rayMouse, imGuiMouse) \
@@ -300,6 +314,255 @@ static ImGuiKey RaylibKeyToImGui(KeyboardKey key)
     case KEY_KP_EQUAL: return ImGuiKey_KeypadEqual;
     default: return ImGuiKey_None;
     };
+}
+
+static ImGuiKey RaylibCharToImGuiKey(int c)
+{
+    if (c >= 'a' && c <= 'z') return (ImGuiKey)(ImGuiKey_A + (c - 'a'));
+    if (c >= 'A' && c <= 'Z') return (ImGuiKey)(ImGuiKey_A + (c - 'A'));
+    if (c >= '0' && c <= '9') return (ImGuiKey)(ImGuiKey_0 + (c - '0'));
+
+    switch (c)
+    {
+    case '`': return ImGuiKey_GraveAccent;
+    case '-': return ImGuiKey_Minus;
+    case '=': return ImGuiKey_Equal;
+    case '[': return ImGuiKey_LeftBracket;
+    case ']': return ImGuiKey_RightBracket;
+    case '\\': return ImGuiKey_Backslash;
+    case ',': return ImGuiKey_Comma;
+    case ';': return ImGuiKey_Semicolon;
+    case '\'': return ImGuiKey_Apostrophe;
+    case '.': return ImGuiKey_Period;
+    case '/': return ImGuiKey_Slash;
+    case ' ': return ImGuiKey_Space;
+    default: return ImGuiKey_None;
+    };
+}
+
+#if defined(RLIG_HAS_X11)
+
+typedef struct RligX11Api
+{
+    Display* (*OpenDisplay)(const char*);
+    int (*CloseDisplay)(Display*);
+    KeySym (*KeycodeToKeysym)(Display*, KeyCode, int, int);
+    Status (*GetState)(Display*, unsigned int, XkbStatePtr);
+} RligX11Api;
+
+static RligX11Api RligX11;
+static Display* RligX11Display = NULL;
+static int RligX11InitState = 0;
+static int RligLayoutGroup = 0;
+static int RligLayoutGroupValid = 0;
+
+static const struct
+{
+    KeyboardKey key;
+    KeyCode keycode;
+} RligX11Keycodes[] =
+{
+    { KEY_APOSTROPHE, 48 },
+    { KEY_COMMA, 59 },
+    { KEY_MINUS, 20 },
+    { KEY_PERIOD, 60 },
+    { KEY_SLASH, 61 },
+    { KEY_ZERO, 19 },
+    { KEY_ONE, 10 },
+    { KEY_TWO, 11 },
+    { KEY_THREE, 12 },
+    { KEY_FOUR, 13 },
+    { KEY_FIVE, 14 },
+    { KEY_SIX, 15 },
+    { KEY_SEVEN, 16 },
+    { KEY_EIGHT, 17 },
+    { KEY_NINE, 18 },
+    { KEY_SEMICOLON, 47 },
+    { KEY_EQUAL, 21 },
+    { KEY_A, 38 },
+    { KEY_B, 56 },
+    { KEY_C, 54 },
+    { KEY_D, 40 },
+    { KEY_E, 26 },
+    { KEY_F, 41 },
+    { KEY_G, 42 },
+    { KEY_H, 43 },
+    { KEY_I, 31 },
+    { KEY_J, 44 },
+    { KEY_K, 45 },
+    { KEY_L, 46 },
+    { KEY_M, 58 },
+    { KEY_N, 57 },
+    { KEY_O, 32 },
+    { KEY_P, 33 },
+    { KEY_Q, 24 },
+    { KEY_R, 27 },
+    { KEY_S, 39 },
+    { KEY_T, 28 },
+    { KEY_U, 30 },
+    { KEY_V, 55 },
+    { KEY_W, 25 },
+    { KEY_X, 53 },
+    { KEY_Y, 29 },
+    { KEY_Z, 52 },
+    { KEY_SPACE, 65 },
+    { KEY_GRAVE, 49 },
+    { KEY_LEFT_BRACKET, 34 },
+    { KEY_BACKSLASH, 51 },
+    { KEY_RIGHT_BRACKET, 35 },
+};
+
+static bool RligX11Init(void)
+{
+    if (RligX11InitState != 0)
+        return RligX11InitState > 0;
+
+    RligX11InitState = -1;
+
+    void* lib = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
+    if (lib == NULL)
+        return false;
+
+    RligX11.OpenDisplay = (Display* (*)(const char*))dlsym(lib, "XOpenDisplay");
+    RligX11.CloseDisplay = (int (*)(Display*))dlsym(lib, "XCloseDisplay");
+    RligX11.KeycodeToKeysym = (KeySym (*)(Display*, KeyCode, int, int))dlsym(lib, "XkbKeycodeToKeysym");
+    RligX11.GetState = (Status (*)(Display*, unsigned int, XkbStatePtr))dlsym(lib, "XkbGetState");
+
+    if (RligX11.OpenDisplay == NULL || RligX11.KeycodeToKeysym == NULL || RligX11.GetState == NULL)
+        return false;
+
+    RligX11Display = RligX11.OpenDisplay(NULL);
+    if (RligX11Display == NULL)
+        return false;
+
+    RligX11InitState = 1;
+    return true;
+}
+
+static void RligX11Shutdown(void)
+{
+    if (RligX11Display != NULL && RligX11.CloseDisplay != NULL)
+        RligX11.CloseDisplay(RligX11Display);
+
+    RligX11Display = NULL;
+    RligX11InitState = 0;
+    RligLayoutGroupValid = 0;
+}
+
+static int RligX11CharForKey(KeyboardKey key)
+{
+    if (!RligX11Init())
+        return 0;
+
+    if (!RligLayoutGroupValid)
+    {
+        XkbStateRec state;
+        RligLayoutGroup = 0;
+
+        if (RligX11.GetState(RligX11Display, XkbUseCoreKbd, &state) == Success)
+            RligLayoutGroup = state.group;
+
+        RligLayoutGroupValid = 1;
+    }
+
+    for (unsigned int i = 0; i < sizeof(RligX11Keycodes)/sizeof(RligX11Keycodes[0]); ++i)
+    {
+        if (RligX11Keycodes[i].key != key)
+            continue;
+
+        KeySym keysym = RligX11.KeycodeToKeysym(RligX11Display, RligX11Keycodes[i].keycode, RligLayoutGroup, 0);
+
+        if (keysym >= 0x20 && keysym <= 0x7e)
+            return (int)keysym;
+
+        return 0;
+    }
+
+    return 0;
+}
+
+#elif defined(_WIN32)
+
+static int RligWin32CharForKey(KeyboardKey key)
+{
+    UINT vk = 0;
+
+    if (((int)key >= 'A' && (int)key <= 'Z') || ((int)key >= '0' && (int)key <= '9'))
+    {
+        vk = (UINT)key;
+    }
+    else
+    {
+        switch (key)
+        {
+        case KEY_SPACE: vk = VK_SPACE; break;
+        case KEY_APOSTROPHE: vk = VK_OEM_7; break;
+        case KEY_COMMA: vk = VK_OEM_COMMA; break;
+        case KEY_MINUS: vk = VK_OEM_MINUS; break;
+        case KEY_PERIOD: vk = VK_OEM_PERIOD; break;
+        case KEY_SLASH: vk = VK_OEM_2; break;
+        case KEY_SEMICOLON: vk = VK_OEM_1; break;
+        case KEY_EQUAL: vk = VK_OEM_PLUS; break;
+        case KEY_LEFT_BRACKET: vk = VK_OEM_4; break;
+        case KEY_BACKSLASH: vk = VK_OEM_5; break;
+        case KEY_RIGHT_BRACKET: vk = VK_OEM_6; break;
+        case KEY_GRAVE: vk = VK_OEM_3; break;
+        default: return 0;
+        };
+    }
+
+    UINT result = MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, GetKeyboardLayout(0));
+
+    if ((result & 0x80000000u) != 0)
+        return 0;
+
+    result &= 0xffff;
+
+    if (result < 0x20 || result > 0x7e)
+        return 0;
+
+    return (int)result;
+}
+
+static void RligWin32Shutdown(void) { }
+
+#endif
+
+static void RligLayoutBeginFrame(void)
+{
+#if defined(RLIG_HAS_X11)
+    RligLayoutGroupValid = 0;
+#endif
+}
+
+static void RligLayoutShutdown(void)
+{
+#if defined(RLIG_HAS_X11)
+    RligX11Shutdown();
+#elif defined(_WIN32)
+    RligWin32Shutdown();
+#endif
+}
+
+static ImGuiKey RaylibKeyToImGuiLocalized(KeyboardKey key)
+{
+    int c = 0;
+
+#if defined(RLIG_HAS_X11)
+    c = RligX11CharForKey(key);
+#elif defined(_WIN32)
+    c = RligWin32CharForKey(key);
+#endif
+
+    if (c != 0)
+    {
+        ImGuiKey localized = RaylibCharToImGuiKey(c);
+
+        if (localized != ImGuiKey_None)
+            return localized;
+    }
+
+    return RaylibKeyToImGui(key);
 }
 
 static MouseCursor ImGuiCursorToRaylib(ImGuiMouseCursor cursor)
@@ -624,6 +887,8 @@ void ImGui_ImplRaylib_Shutdown()
     ImGuiIO* io = igGetIO_Nil();
     Texture2D* fontTexture = (Texture2D*)(uintptr_t)io->Fonts->TexRef._TexID;
 
+    RligLayoutShutdown();
+
     if (fontTexture)
     {
         UnloadTexture(*fontTexture);
@@ -677,6 +942,8 @@ bool ImGui_ImplRaylib_ProcessEvents(void)
 {
 	ImGuiIO* io = igGetIO_Nil();
 
+	RligLayoutBeginFrame();
+
 	bool focused = IsWindowFocused();
 	if (focused != LastFrameFocused)
 		ImGuiIO_AddFocusEvent(io, focused);
@@ -707,7 +974,7 @@ bool ImGui_ImplRaylib_ProcessEvents(void)
 	int keyId = GetKeyPressed();
 	while (keyId != 0)
 	{
-        ImGuiKey key = RaylibKeyToImGui(keyId);
+        ImGuiKey key = RaylibKeyToImGuiLocalized((KeyboardKey)keyId);
         if(key != ImGuiKey_None) {
 			ImGuiIO_AddKeyEvent(io, key, true);
         }
@@ -718,7 +985,7 @@ bool ImGui_ImplRaylib_ProcessEvents(void)
 	for (int ki = 0; ki < RaylibKeyCount; ++ki)
 	{
 		if (IsKeyReleased(RaylibKeys[ki]))
-			ImGuiIO_AddKeyEvent(io, RaylibKeyToImGui(RaylibKeys[ki]), false);
+			ImGuiIO_AddKeyEvent(io, RaylibKeyToImGuiLocalized(RaylibKeys[ki]), false);
 	}
 
 	// add the text input in order
